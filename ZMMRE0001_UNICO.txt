@@ -1,0 +1,756 @@
+*
+* programa       ZMMRE0001
+* modulo         mm - materiales
+* empresa        Deloitte
+* tipo           reporte ejecutable, paquete ZMM, grupo S_MM
+* transaccion    pendiente de asignacion si se requiere
+* autor          Codex, borrador para revision de Lenin Sanchez
+* solicitante    Erika Lozornio, coordinacion de Nadia Cruz
+* creacion       15.12.2026, fecha del borrador
+* objetivo       extraer en ecc la clasificacion 032 de estrategias de liberacion
+*                y comprobar la cobertura de requisitos, estados y valoraciones.
+* fuente         tablas de compras y funciones estandar de lectura de clasificacion
+* salida         listado interactivo y siete archivos locales opcionales
+* resultados     s lectura completa por conteos, w revisar, e error de lectura
+* 
+* bitacora de modificaciones
+* @001 | Codex | 15.12.2026 | Lenin Sanchez
+* adaptacion del extractor a la nomenclatura y estructura solicitadas.
+*
+
+REPORT zmmre0001 LINE-SIZE 220.
+
+*
+* @001 inicio de eventos del reporte
+*
+
+*
+* @001 inicio de ZMMRE0001TOP
+*
+
+*
+* tablas de referencia y constantes de clasificacion
+*
+TABLES: t16fg, t16fs.
+CONSTANTS c_tipo TYPE klah-klart VALUE '032'.
+*
+* tipos locales para el listado, los valores y los controles de duplicados
+*
+TYPES ty_lines TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+TYPES: BEGIN OF ty_sum,
+         estado TYPE c LENGTH 1,
+         tipo_clase TYPE klah-klart,
+         frgot TYPE t16fg-frgot,
+         frggr TYPE t16fs-frggr,
+         frgsx TYPE t16fs-frgsx,
+         clase TYPE t16fg-frgkl,
+         objeto TYPE bapi1003_key-object,
+         status TYPE bapi1003_key-status,
+         estandar TYPE bapi1003_key-stdclass,
+         requisitos TYPE i,
+         estados TYPE i,
+         esperadas TYPE i,
+         valoradas TYPE i,
+         valores TYPE i,
+         mensaje TYPE c LENGTH 100,
+       END OF ty_sum.
+TYPES: BEGIN OF ty_val,
+         objeto TYPE bapi1003_key-object,
+         clase TYPE t16fg-frgkl,
+         atributo TYPE c LENGTH 30,
+         tipo TYPE c LENGTH 4,
+         valor TYPE string,
+         hasta TYPE string,
+         relacion TYPE string,
+         unidad TYPE string,
+       END OF ty_val.
+TYPES: BEGIN OF ty_cache,
+         nombre TYPE t16fg-frgkl,
+         cantidad TYPE i,
+         error TYPE abap_bool,
+         aviso TYPE abap_bool,
+       END OF ty_cache.
+TYPES: BEGIN OF ty_seen,
+         nombre TYPE cabn-atnam,
+         error TYPE abap_bool,
+         aviso TYPE abap_bool,
+       END OF ty_seen.
+*
+* tablas internas, areas de trabajo y variables globales
+*
+DATA: v_errores TYPE i, v_avisos TYPE i.
+DATA: it_resumen TYPE STANDARD TABLE OF ty_sum WITH EMPTY KEY,
+      wa_resumen TYPE ty_sum,
+      it_valores TYPE STANDARD TABLE OF ty_val WITH EMPTY KEY,
+      it_clases TYPE HASHED TABLE OF ty_cache WITH UNIQUE KEY nombre,
+      it_caract TYPE HASHED TABLE OF ty_seen WITH UNIQUE KEY nombre,
+      it_csv_def TYPE ty_lines, it_csv_det TYPE ty_lines, it_csv_clase TYPE ty_lines,
+      it_csv_rel TYPE ty_lines, it_csv_est TYPE ty_lines, it_csv_val TYPE ty_lines,
+      it_csv_log TYPE ty_lines,
+      v_ruta TYPE string, v_separador TYPE c LENGTH 1,
+      v_ejecucion TYPE string, v_linea TYPE string,
+      v_error TYPE abap_bool, v_aviso TYPE abap_bool,
+      v_atributo TYPE cabn-atnam, v_origen TYPE string,
+      it_valoradas TYPE SORTED TABLE OF cabn-atnam
+                    WITH UNIQUE KEY table_line,
+      v_alv TYPE REF TO cl_salv_table.
+
+
+*
+* objeto de liberacion y filtros de seleccion
+*
+SELECTION-SCREEN BEGIN OF BLOCK v_obj WITH FRAME TITLE v_b1.
+SELECTION-SCREEN BEGIN OF LINE.
+PARAMETERS rb_sol RADIOBUTTON GROUP obj1 DEFAULT 'X'.
+SELECTION-SCREEN COMMENT 4(23) v_t1 FOR FIELD rb_sol.
+PARAMETERS rb_ped RADIOBUTTON GROUP obj1.
+SELECTION-SCREEN COMMENT 30(29) v_t2 FOR FIELD rb_ped.
+PARAMETERS rb_ambos RADIOBUTTON GROUP obj1.
+SELECTION-SCREEN COMMENT 62(10) v_t3 FOR FIELD rb_ambos.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK v_obj.
+SELECTION-SCREEN BEGIN OF BLOCK v_sel WITH FRAME TITLE v_b2.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) v_t4 FOR FIELD s_class.
+SELECTION-SCREEN POSITION 28.
+SELECT-OPTIONS s_class FOR t16fg-frgkl NO INTERVALS.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) v_t5 FOR FIELD s_grupo.
+SELECTION-SCREEN POSITION 28.
+SELECT-OPTIONS s_grupo FOR t16fs-frggr.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) v_t6 FOR FIELD s_est.
+SELECTION-SCREEN POSITION 28.
+SELECT-OPTIONS s_est FOR t16fs-frgsx.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) v_t7 FOR FIELD p_fecha.
+PARAMETERS p_fecha TYPE sy-datum DEFAULT sy-datum OBLIGATORY.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK v_sel.
+*
+* salida interactiva y directorio opcional
+*
+SELECTION-SCREEN BEGIN OF BLOCK v_sal WITH FRAME TITLE v_b3.
+SELECTION-SCREEN BEGIN OF LINE.
+PARAMETERS rb_alv RADIOBUTTON GROUP out1 DEFAULT 'X' USER-COMMAND flg.
+SELECTION-SCREEN COMMENT 4(23) v_t8 FOR FIELD rb_alv.
+PARAMETERS rb_csv RADIOBUTTON GROUP out1.
+SELECTION-SCREEN COMMENT 30(36) v_t9 FOR FIELD rb_csv.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+SELECTION-SCREEN COMMENT 1(25) v_ta FOR FIELD p_dir MODIF ID dir.
+PARAMETERS p_dir TYPE string LOWER CASE VISIBLE LENGTH 45 MODIF ID dir.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN END OF BLOCK v_sal.
+
+*
+* eventos del listado interactivo
+*
+CLASS cl_eventos DEFINITION.
+  PUBLIC SECTION.
+    CLASS-METHODS detail FOR EVENT double_click OF cl_salv_events_table
+      IMPORTING row column.
+ENDCLASS.
+CLASS cl_eventos IMPLEMENTATION.
+*
+* mostrar todos los valores del objeto seleccionado, incluidos los multiples
+*
+  METHOD detail.
+    READ TABLE it_resumen INDEX row INTO DATA(wa_fila).
+    IF sy-subrc <> 0. RETURN. ENDIF.
+    DATA it_detalle TYPE STANDARD TABLE OF ty_val WITH EMPTY KEY.
+    LOOP AT it_valores INTO DATA(wa_valor) WHERE objeto = wa_fila-objeto AND clase = wa_fila-clase.
+      APPEND wa_valor TO it_detalle.
+    ENDLOOP.
+    IF it_detalle IS INITIAL.
+      MESSAGE wa_fila-mensaje TYPE 'S'. RETURN.
+    ENDIF.
+    TRY.
+        cl_salv_table=>factory( IMPORTING r_salv_table = DATA(v_detalle)
+                                CHANGING t_table = it_detalle ).
+        v_detalle->get_columns( )->set_optimize( abap_true ).
+        DATA(v_columnas) = v_detalle->get_columns( ).
+        LOOP AT v_columnas->get( ) INTO DATA(wa_columna).
+          wa_columna-r_column->set_long_text( CONV #( wa_columna-columnname ) ).
+          wa_columna-r_column->set_medium_text( CONV #( wa_columna-columnname ) ).
+          wa_columna-r_column->set_short_text( CONV #( wa_columna-columnname ) ).
+        ENDLOOP.
+        v_detalle->get_functions( )->set_all( abap_true ).
+        v_detalle->set_screen_popup( start_column = 3 end_column = 125
+                              start_line = 3 end_line = 22 ).
+        v_detalle->display( ).
+      CATCH cx_salv_msg INTO DATA(v_excepcion).
+        MESSAGE v_excepcion->get_text( ) TYPE 'S' DISPLAY LIKE 'E'.
+    ENDTRY.
+  ENDMETHOD.
+ENDCLASS.
+
+*
+* @001 fin de ZMMRE0001TOP
+*
+
+
+*
+* inicializar las etiquetas en castellano
+*
+INITIALIZATION.
+  v_b1 = 'Objeto de liberacion'. v_b2 = 'Filtros de clasificacion 032'.
+  v_b3 = 'Salida'. v_t1 = 'Solicitudes de pedido'.
+  v_t2 = 'Documentos de compras (2)'. v_t3 = 'Ambos'.
+  v_t4 = 'Clase'. v_t5 = 'Grupo de liberacion'. v_t6 = 'Estrategia'.
+  v_t7 = 'Fecha clave'. v_t8 = 'Visualizar ALV'.
+  v_t9 = 'Descargar siete CSV y mostrar ALV'. v_ta = 'Directorio local'.
+
+*
+* mostrar la ruta solo para descarga local
+*
+AT SELECTION-SCREEN OUTPUT.
+  LOOP AT SCREEN.
+    IF screen-group1 = 'DIR'.
+      IF rb_csv IS INITIAL. screen-active = 0. ENDIF.
+      MODIFY SCREEN.
+    ENDIF.
+  ENDLOOP.
+
+*
+* seleccionar una carpeta existente
+*
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_dir.
+  cl_gui_frontend_services=>directory_browse(
+    CHANGING selected_folder = p_dir EXCEPTIONS OTHERS = 1 ).
+  IF sy-subrc <> 0. MESSAGE 'No se pudo abrir el directorio' TYPE 'S'. ENDIF.
+
+*
+* validar los parametros antes de la ejecucion
+*
+AT SELECTION-SCREEN.
+  IF sy-ucomm = 'ONLI' AND rb_csv = 'X' AND p_dir IS INITIAL.
+    MESSAGE 'Seleccione el directorio local' TYPE 'E'.
+  ENDIF.
+
+*
+* leer la configuracion y las asignaciones de la muestra
+*
+START-OF-SELECTION.
+  PERFORM f_extraer.
+
+*
+* generar los archivos solicitados y mostrar el resumen
+*
+END-OF-SELECTION.
+  IF it_resumen IS NOT INITIAL.
+    PERFORM f_salida.
+  ENDIF.
+
+*
+* @001 inicio de ZMMRE0001F01
+*
+
+*
+* proteger comillas y conservar la representacion numerica independiente del usuario
+* --> v_dato  dato
+* <-> v_csv  csv
+*
+FORM f_celda USING v_dato TYPE any CHANGING v_csv TYPE string.
+  DATA v_texto TYPE string.
+  DATA v_tipo TYPE c.
+  DESCRIBE FIELD v_dato TYPE v_tipo.
+  CASE v_tipo.
+    WHEN 'F' OR 'P' OR 'I' OR 'a' OR 'e'.
+      v_texto = |{ CONV decfloat34( v_dato ) NUMBER = RAW }|.
+    WHEN OTHERS.
+      v_texto = v_dato.
+  ENDCASE.
+  REPLACE ALL OCCURRENCES OF '"' IN v_texto WITH '""'.
+  IF v_csv IS NOT INITIAL. v_csv = v_csv && ';'. ENDIF.
+  v_csv = v_csv && '"' && v_texto && '"'.
+ENDFORM.
+
+*
+* serializar una estructura plana con cabecera dinamica
+* --> wa_dato  dato
+* <-> it_destino  destino
+*
+FORM f_fila USING wa_dato TYPE any CHANGING it_destino TYPE ty_lines.
+  DATA: v_cabecera TYPE string, v_fila TYPE string.
+  DATA(v_tipo) = CAST cl_abap_structdescr(
+    cl_abap_typedescr=>describe_by_data( wa_dato ) ).
+  LOOP AT v_tipo->components INTO DATA(wa_campo).
+    ASSIGN COMPONENT wa_campo-name OF STRUCTURE wa_dato TO FIELD-SYMBOL(<fs_valor>).
+    IF sy-subrc <> 0. CONTINUE. ENDIF.
+    IF it_destino IS INITIAL. PERFORM f_celda USING wa_campo-name CHANGING v_cabecera. ENDIF.
+    PERFORM f_celda USING <fs_valor> CHANGING v_fila.
+  ENDLOOP.
+  IF it_destino IS INITIAL. APPEND v_cabecera TO it_destino. ENDIF.
+  APPEND v_fila TO it_destino.
+ENDFORM.
+
+*
+* guardar cada componente de una estructura con su clave, seccion y fila
+* --> v_clave  clave
+* --> v_seccion  seccion
+* --> v_indice  indice
+* --> wa_dato  dato
+* <-> it_destino  destino
+*
+FORM f_propiedades USING v_clave TYPE any v_seccion TYPE any v_indice TYPE i wa_dato TYPE any
+           CHANGING it_destino TYPE ty_lines.
+  DATA: v_prefijo TYPE string, v_fila TYPE string.
+  PERFORM f_celda USING v_clave CHANGING v_prefijo.
+  PERFORM f_celda USING v_seccion CHANGING v_prefijo.
+  PERFORM f_celda USING v_indice CHANGING v_prefijo.
+  DATA(v_tipo) = CAST cl_abap_structdescr(
+    cl_abap_typedescr=>describe_by_data( wa_dato ) ).
+  LOOP AT v_tipo->components INTO DATA(wa_campo).
+    ASSIGN COMPONENT wa_campo-name OF STRUCTURE wa_dato TO FIELD-SYMBOL(<fs_valor>).
+    IF sy-subrc <> 0. CONTINUE. ENDIF.
+    v_fila = v_prefijo.
+    PERFORM f_celda USING wa_campo-name CHANGING v_fila.
+    PERFORM f_celda USING <fs_valor> CHANGING v_fila.
+    APPEND v_fila TO it_destino.
+  ENDLOOP.
+ENDFORM.
+
+*
+* numerar las entradas de detalle de la seccion
+* --> v_clave  clave
+* --> v_seccion  seccion
+* --> it_origen  origen
+* <-> it_destino  destino
+*
+FORM f_filas USING v_clave TYPE any v_seccion TYPE any it_origen TYPE ANY TABLE
+          CHANGING it_destino TYPE ty_lines.
+  DATA v_indice TYPE i.
+*
+* mantener una fila independiente para cada valor de la estrategia
+*
+  LOOP AT it_origen ASSIGNING FIELD-SYMBOL(<fs_fila>).
+    ADD 1 TO v_indice.
+    PERFORM f_propiedades USING v_clave v_seccion v_indice <fs_fila> CHANGING it_destino.
+  ENDLOOP.
+ENDFORM.
+
+*
+* guardar el mensaje con sistema, mandante y contexto de lectura
+* --> v_tipo  tipo
+* --> v_mensaje  mensaje
+*
+FORM f_registrar USING v_tipo TYPE any v_mensaje TYPE any.
+  DATA v_fila TYPE string.
+  PERFORM f_celda USING sy-sysid CHANGING v_fila.
+  PERFORM f_celda USING sy-mandt CHANGING v_fila.
+  PERFORM f_celda USING p_fecha CHANGING v_fila.
+  PERFORM f_celda USING wa_resumen-objeto CHANGING v_fila.
+  PERFORM f_celda USING wa_resumen-clase CHANGING v_fila.
+  PERFORM f_celda USING v_atributo CHANGING v_fila.
+  PERFORM f_celda USING v_origen CHANGING v_fila.
+  PERFORM f_celda USING v_tipo CHANGING v_fila.
+  PERFORM f_celda USING v_mensaje CHANGING v_fila.
+  APPEND v_fila TO it_csv_log.
+ENDFORM.
+
+*
+* clasificar el mensaje devuelto por la interfaz de lectura
+* --> wa_retorno  retorno
+*
+FORM f_retorno USING wa_retorno TYPE bapiret2.
+  IF wa_retorno IS INITIAL. RETURN. ENDIF.
+  IF wa_retorno-type CA 'EAX'. v_error = 'X'. ENDIF.
+  IF wa_retorno-type = 'W'. v_aviso = 'X'. ENDIF.
+  DATA(v_texto) = |{ wa_retorno-id } { wa_retorno-number } { wa_retorno-message } { wa_retorno-parameter } { wa_retorno-field }|.
+  PERFORM f_registrar USING wa_retorno-type v_texto.
+ENDFORM.
+
+*
+* leer una sola vez cada caracteristica y conservar sus datos dependientes
+* --> v_nombre  nombre
+* <-> wa_cache  cache
+*
+FORM f_caracteristica USING v_nombre TYPE cabn-atnam CHANGING wa_cache TYPE ty_cache.
+  DATA: wa_detalle TYPE bapicharactdetail,
+        it_textos TYPE STANDARD TABLE OF bapicharactdescr,
+        it_referencias TYPE STANDARD TABLE OF bapicharactreferences,
+        it_restricciones TYPE STANDARD TABLE OF bapicharactrestrictions,
+        it_numeros TYPE STANDARD TABLE OF bapicharactvaluesnum,
+        it_cadenas TYPE STANDARD TABLE OF bapicharactvalueschar,
+        it_monedas TYPE STANDARD TABLE OF bapicharactvaluescurr,
+        it_descripciones TYPE STANDARD TABLE OF bapicharactvaluesdescr,
+        it_retorno TYPE STANDARD TABLE OF bapiret2.
+  READ TABLE it_caract WITH TABLE KEY nombre = v_nombre INTO DATA(wa_item).
+  IF sy-subrc <> 0.
+    CLEAR: v_error, v_aviso.
+    v_atributo = v_nombre. v_origen = 'BAPI_CHARACT_GETDETAIL'.
+*
+* recuperar textos, restricciones y valores permitidos sin perder repeticiones
+*
+    CALL FUNCTION 'BAPI_CHARACT_GETDETAIL'
+      EXPORTING charactname = v_nombre keydate = p_fecha
+      IMPORTING charactdetail = wa_detalle
+      TABLES charactdescr = it_textos charactreferences = it_referencias
+             charactrestrictions = it_restricciones charactvaluesnum = it_numeros
+             charactvalueschar = it_cadenas charactvaluescurr = it_monedas
+             charactvaluesdescr = it_descripciones return = it_retorno.
+    LOOP AT it_retorno INTO DATA(wa_mensaje). PERFORM f_retorno USING wa_mensaje. ENDLOOP.
+    IF wa_detalle-charact_name IS INITIAL.
+      v_error = 'X'. PERFORM f_registrar USING 'E' 'Sin definicion de caracteristica'.
+    ENDIF.
+    IF v_error IS INITIAL.
+      PERFORM f_fila USING wa_detalle CHANGING it_csv_def.
+      PERFORM f_filas USING v_nombre 'CHARACTDESCR' it_textos CHANGING it_csv_det.
+      PERFORM f_filas USING v_nombre 'CHARACTREFERENCES' it_referencias CHANGING it_csv_det.
+      PERFORM f_filas USING v_nombre 'CHARACTRESTRICTIONS' it_restricciones CHANGING it_csv_det.
+      PERFORM f_filas USING v_nombre 'CHARACTVALUESNUM' it_numeros CHANGING it_csv_det.
+      PERFORM f_filas USING v_nombre 'CHARACTVALUESCHAR' it_cadenas CHANGING it_csv_det.
+      PERFORM f_filas USING v_nombre 'CHARACTVALUESCURR' it_monedas CHANGING it_csv_det.
+      PERFORM f_filas USING v_nombre 'CHARACTVALUESDESCR' it_descripciones CHANGING it_csv_det.
+    ENDIF.
+    wa_item-nombre = v_nombre. wa_item-error = v_error. wa_item-aviso = v_aviso.
+    INSERT wa_item INTO TABLE it_caract.
+    CLEAR v_atributo.
+  ENDIF.
+  IF wa_item-error = 'X'. wa_cache-error = 'X'. ENDIF.
+  IF wa_item-aviso = 'X'. wa_cache-aviso = 'X'. ENDIF.
+ENDFORM.
+
+*
+* leer la clase y sus relaciones en la fecha clave
+* <-- wa_cache  cache
+*
+FORM f_clase CHANGING wa_cache TYPE ty_cache.
+  DATA: wa_basico TYPE bapi1003_basic, wa_doc TYPE bapi1003_docu,
+        wa_extra TYPE bapi1003_add, wa_norma TYPE bapi1003_stand,
+        wa_mensaje TYPE bapiret2,
+        it_textos TYPE STANDARD TABLE OF bapi1003_catch_r,
+        it_largos TYPE STANDARD TABLE OF bapi1003_longtext_r,
+        it_atributos TYPE STANDARD TABLE OF bapi1003_charact_r,
+        it_asignados TYPE STANDARD TABLE OF bapi1003_char_val_r,
+        BEGIN OF wa_relacion,
+          classnum TYPE t16fg-frgkl,
+          classtype TYPE klah-klart,
+          secuencia TYPE i.
+          INCLUDE TYPE bapi1003_charact_r.
+  DATA END OF wa_relacion.
+  CLEAR: wa_cache, v_error, v_aviso.
+  wa_cache-nombre = wa_resumen-clase.
+  v_origen = 'BAPI_CLASS_GETDETAIL'.
+  CALL FUNCTION 'BAPI_CLASS_GETDETAIL'
+    EXPORTING classtype = c_tipo classnum = wa_cache-nombre
+              keydate = p_fecha languint = sy-langu
+    IMPORTING classbasicdata = wa_basico classdocument = wa_doc
+              classadditional = wa_extra classstandard = wa_norma return = wa_mensaje
+    TABLES classdescriptions = it_textos classlongtexts = it_largos
+           classcharacteristics = it_atributos classcharvalues = it_asignados.
+  PERFORM f_retorno USING wa_mensaje.
+  wa_cache-error = v_error. wa_cache-aviso = v_aviso.
+  IF v_error IS INITIAL.
+    wa_cache-cantidad = lines( it_atributos ).
+    IF it_atributos IS INITIAL.
+      wa_cache-aviso = 'X'. PERFORM f_registrar USING 'W' 'Clase sin caracteristicas'.
+    ENDIF.
+    PERFORM f_propiedades USING wa_cache-nombre 'CLASSBASICDATA' 1 wa_basico CHANGING it_csv_clase.
+    PERFORM f_propiedades USING wa_cache-nombre 'CLASSDOCUMENT' 1 wa_doc CHANGING it_csv_clase.
+    PERFORM f_propiedades USING wa_cache-nombre 'CLASSADDITIONAL' 1 wa_extra CHANGING it_csv_clase.
+    PERFORM f_propiedades USING wa_cache-nombre 'CLASSSTANDARD' 1 wa_norma CHANGING it_csv_clase.
+    PERFORM f_filas USING wa_cache-nombre 'CLASSDESCRIPTIONS' it_textos CHANGING it_csv_clase.
+    PERFORM f_filas USING wa_cache-nombre 'CLASSLONGTEXTS' it_largos CHANGING it_csv_clase.
+    PERFORM f_filas USING wa_cache-nombre 'CLASSCHARVALUES' it_asignados CHANGING it_csv_clase.
+*
+* conservar el orden devuelto por la clase antes de leer cada atributo
+*
+    LOOP AT it_atributos INTO DATA(wa_atributo).
+      CLEAR wa_relacion.
+      wa_relacion-secuencia = sy-tabix.
+      MOVE-CORRESPONDING wa_atributo TO wa_relacion.
+      wa_relacion-classnum = wa_cache-nombre. wa_relacion-classtype = c_tipo.
+      PERFORM f_fila USING wa_relacion CHANGING it_csv_rel.
+      PERFORM f_caracteristica USING wa_atributo-name_char CHANGING wa_cache.
+    ENDLOOP.
+  ENDIF.
+  INSERT wa_cache INTO TABLE it_clases.
+ENDFORM.
+
+*
+* leer campos opcionales segun la version del diccionario instalada
+* --> wa_fila  fila
+* --> v_campo  campo
+* <-- v_resultado  resultado
+*
+FORM f_componente USING wa_fila TYPE any v_campo TYPE string CHANGING v_resultado TYPE string.
+  CLEAR v_resultado.
+  ASSIGN COMPONENT v_campo OF STRUCTURE wa_fila TO FIELD-SYMBOL(<fs_dato>).
+  IF sy-subrc <> 0. RETURN. ENDIF.
+  DATA v_tipo TYPE c.
+  DESCRIBE FIELD <fs_dato> TYPE v_tipo.
+  IF v_tipo CA 'FPIae'.
+    v_resultado = |{ CONV decfloat34( <fs_dato> ) NUMBER = RAW }|.
+  ELSE.
+    v_resultado = <fs_dato>.
+  ENDIF.
+ENDFORM.
+
+*
+* generar una fila por valor y contar nombres de caracteristicas distintos
+* --> v_tipo  tipo
+* --> it_origen  origen
+*
+FORM f_valores USING v_tipo TYPE c it_origen TYPE ANY TABLE.
+  DATA: v_fila TYPE string, v_texto TYPE string, v_campo TYPE string,
+        wa_valor TYPE ty_val, it_campos TYPE ty_lines, v_id TYPE cabn-atnam.
+  SPLIT 'CHARACT VALUE_CHAR VALUE_CHAR_LONG VALUE_NEUTRAL VALUE_NEUTRAL_LONG VALUE_FROM VALUE_TO VALUE_RELATION'
+    AT space INTO TABLE it_campos.
+  APPEND 'UNIT_FROM' TO it_campos. APPEND 'UNIT_TO' TO it_campos.
+  APPEND 'UNIT_FROM_ISO' TO it_campos. APPEND 'UNIT_TO_ISO' TO it_campos.
+  APPEND 'CURRENCY_FROM' TO it_campos. APPEND 'CURRENCY_TO' TO it_campos.
+  APPEND 'CURRENCY_FROM_ISO' TO it_campos. APPEND 'CURRENCY_TO_ISO' TO it_campos.
+  APPEND 'INSTANCE' TO it_campos. APPEND 'INHERITED' TO it_campos.
+  APPEND 'CHARACT_DESCR' TO it_campos.
+  LOOP AT it_origen ASSIGNING FIELD-SYMBOL(<fs_fila>).
+    CLEAR: v_fila, wa_valor.
+    wa_valor-objeto = wa_resumen-objeto. wa_valor-clase = wa_resumen-clase. wa_valor-tipo = v_tipo.
+    PERFORM f_celda USING wa_resumen-frggr CHANGING v_fila.
+    PERFORM f_celda USING wa_resumen-frgsx CHANGING v_fila.
+    PERFORM f_celda USING wa_resumen-objeto CHANGING v_fila.
+    PERFORM f_celda USING wa_resumen-clase CHANGING v_fila.
+    PERFORM f_celda USING c_tipo CHANGING v_fila.
+    PERFORM f_celda USING v_tipo CHANGING v_fila.
+    LOOP AT it_campos INTO v_campo.
+      PERFORM f_componente USING <fs_fila> v_campo CHANGING v_texto.
+      PERFORM f_celda USING v_texto CHANGING v_fila.
+      CASE v_campo.
+        WHEN 'CHARACT'. wa_valor-atributo = v_texto. v_id = v_texto.
+          INSERT v_id INTO TABLE it_valoradas.
+        WHEN 'VALUE_CHAR' OR 'VALUE_CHAR_LONG' OR 'VALUE_FROM'.
+          IF v_texto IS NOT INITIAL. wa_valor-valor = v_texto. ENDIF.
+        WHEN 'VALUE_TO'. wa_valor-hasta = v_texto.
+        WHEN 'VALUE_RELATION'. wa_valor-relacion = v_texto.
+        WHEN 'UNIT_FROM' OR 'CURRENCY_FROM'.
+          IF v_texto IS NOT INITIAL. wa_valor-unidad = v_texto. ENDIF.
+      ENDCASE.
+    ENDLOOP.
+    APPEND v_fila TO it_csv_val. APPEND wa_valor TO it_valores.
+    ADD 1 TO wa_resumen-valores.
+  ENDLOOP.
+ENDFORM.
+
+*
+* leer la clasificacion y distinguir las excepciones de las lecturas sin valores
+*
+FORM f_objeto.
+  DATA: it_caracter TYPE STANDARD TABLE OF bapi1003_alloc_values_char,
+        it_numeros TYPE STANDARD TABLE OF bapi1003_alloc_values_num,
+        it_monedas TYPE STANDARD TABLE OF bapi1003_alloc_values_curr,
+        it_retorno TYPE STANDARD TABLE OF bapiret2,
+        wa_cache TYPE ty_cache.
+  CLEAR: v_error, v_aviso, it_valoradas.
+  IF wa_resumen-clase IS INITIAL.
+    wa_resumen-estado = 'E'. wa_resumen-mensaje = 'Grupo sin clase asignada'.
+    RETURN.
+  ENDIF.
+  READ TABLE it_clases WITH TABLE KEY nombre = wa_resumen-clase INTO wa_cache.
+  IF sy-subrc <> 0. PERFORM f_clase CHANGING wa_cache. ENDIF.
+  wa_resumen-esperadas = wa_cache-cantidad.
+  CLEAR: v_error, v_aviso.
+  v_origen = 'BAPI_OBJCL_GETDETAIL'.
+  CALL FUNCTION 'BAPI_OBJCL_GETDETAIL'
+    EXPORTING objectkey = wa_resumen-objeto objecttable = 'T16FS'
+              classnum = wa_resumen-clase classtype = c_tipo
+              keydate = p_fecha unvaluated_chars = space language = sy-langu
+    IMPORTING status = wa_resumen-status standardclass = wa_resumen-estandar
+    TABLES allocvalueschar = it_caracter allocvaluesnum = it_numeros allocvaluescurr = it_monedas return = it_retorno.
+  LOOP AT it_retorno INTO DATA(wa_mensaje).
+    PERFORM f_retorno USING wa_mensaje.
+    IF wa_mensaje-type CA 'EAX'. wa_resumen-mensaje = wa_mensaje-message. ENDIF.
+  ENDLOOP.
+  IF v_error = 'X'.
+    wa_resumen-estado = 'E'.
+    IF wa_resumen-mensaje IS INITIAL. wa_resumen-mensaje = 'Error de lectura del objeto'. ENDIF.
+    RETURN.
+  ENDIF.
+*
+* separar caracteres, numeros y monedas antes de conciliar cantidades
+*
+  PERFORM f_valores USING 'CHAR' it_caracter.
+  PERFORM f_valores USING 'NUM' it_numeros.
+  PERFORM f_valores USING 'CURR' it_monedas.
+  wa_resumen-valoradas = lines( it_valoradas ).
+  wa_resumen-estado = 'W'.
+  IF wa_cache-error = 'X'.
+    wa_resumen-estado = 'E'. wa_resumen-mensaje = 'Error al leer clase o caracteristica'.
+  ELSEIF wa_resumen-status <> '1'.
+    wa_resumen-mensaje = 'Estado de asignacion distinto de 1 o sin asignacion'.
+  ELSEIF wa_resumen-valores = 0.
+    wa_resumen-mensaje = 'Sin valores devueltos. Revisar en CL24N'.
+  ELSEIF wa_resumen-valoradas <> wa_resumen-esperadas.
+    wa_resumen-mensaje = 'Cantidad de caracteristicas valoradas diferente de la clase'.
+  ELSEIF wa_resumen-requisitos = 0 OR wa_resumen-estados = 0.
+    wa_resumen-mensaje = 'Revisar entradas de T16FV o T16FK con MM'.
+  ELSEIF v_aviso = 'X' OR wa_cache-aviso = 'X'.
+    wa_resumen-mensaje = 'Advertencia de BAPI o clase sin caracteristicas'.
+  ELSE.
+    wa_resumen-estado = 'S'. wa_resumen-mensaje = 'Lectura completa segun conteos'.
+  ENDIF.
+ENDFORM.
+
+*
+* escribir un archivo local con marca de codificacion utf-8
+* --> v_archivo  archivo
+* <-> it_contenido  contenido
+*
+FORM f_descarga USING v_archivo TYPE c CHANGING it_contenido TYPE ty_lines.
+  DATA v_destino TYPE string.
+  v_destino = v_ruta && v_archivo.
+  cl_gui_frontend_services=>gui_download(
+    EXPORTING filename = v_destino filetype = 'ASC' codepage = '4110'
+              write_bom = abap_true trunc_trailing_blanks = abap_false
+    CHANGING data_tab = it_contenido EXCEPTIONS OTHERS = 1 ).
+  IF sy-subrc <> 0.
+    MESSAGE |Descarga parcial. Fallo en { v_destino }| TYPE 'E'.
+  ENDIF.
+ENDFORM.
+
+*
+* crear una carpeta independiente por ejecucion y descargar siete archivos
+*
+FORM f_archivos.
+  DATA: v_codigo TYPE i, v_id TYPE sysuuid_c32.
+  IF sy-batch = 'X'. MESSAGE 'Descarga solo en SAP GUI' TYPE 'E'. ENDIF.
+  TRY.
+      v_id = cl_system_uuid=>create_uuid_c32_static( ).
+    CATCH cx_uuid_error.
+      MESSAGE 'No se pudo generar identificador de descarga' TYPE 'E'.
+  ENDTRY.
+  cl_gui_frontend_services=>get_file_separator(
+    CHANGING file_separator = v_separador EXCEPTIONS OTHERS = 1 ).
+  IF sy-subrc <> 0 OR v_separador IS INITIAL.
+    MESSAGE 'Se requiere un frontend compatible' TYPE 'E'.
+  ENDIF.
+  v_ruta = p_dir.
+  DATA(v_ultimo) = strlen( v_ruta ) - 1.
+  IF v_ruta+v_ultimo(1) <> v_separador. v_ruta = v_ruta && v_separador. ENDIF.
+  v_ruta = v_ruta && v_ejecucion && '_' && v_id(8).
+  cl_gui_frontend_services=>directory_create(
+    EXPORTING directory = v_ruta CHANGING rc = v_codigo EXCEPTIONS OTHERS = 1 ).
+  IF sy-subrc <> 0 OR v_codigo <> 0.
+    MESSAGE |No se pudo crear { v_ruta }| TYPE 'E'.
+  ENDIF.
+  v_ruta = v_ruta && v_separador.
+  IF it_csv_def IS INITIAL. APPEND 'CHARACT_NAME' TO it_csv_def. ENDIF.
+  IF it_csv_rel IS INITIAL. APPEND 'CLASSNUM;CLASSTYPE;SECUENCIA;NAME_CHAR' TO it_csv_rel. ENDIF.
+*
+* descargar el registro de ejecucion al final para detectar entregas parciales
+*
+  PERFORM f_descarga USING '01_CARACTERISTICAS.csv' CHANGING it_csv_def.
+  PERFORM f_descarga USING '02_CARACT_DETALLE.csv' CHANGING it_csv_det.
+  PERFORM f_descarga USING '03_CLASES.csv' CHANGING it_csv_clase.
+  PERFORM f_descarga USING '04_CLASE_CARACTERISTICAS.csv' CHANGING it_csv_rel.
+  PERFORM f_descarga USING '05_ESTRATEGIAS.csv' CHANGING it_csv_est.
+  PERFORM f_descarga USING '06_VALORES_CLASIFICACION.csv' CHANGING it_csv_val.
+  PERFORM f_descarga USING '07_LOG_EXTRACCION.csv' CHANGING it_csv_log.
+  MESSAGE |CSV en { v_ruta }| TYPE 'S'.
+ENDFORM.
+
+*
+* seleccionar las estrategias y comprobar sus requisitos y estados actuales
+*
+FORM f_extraer.
+  DATA: r_objeto TYPE RANGE OF t16fg-frgot.
+  CLEAR: v_errores, v_avisos.
+  CLEAR: it_resumen, it_valores, it_clases, it_caract, it_csv_def, it_csv_det, it_csv_clase, it_csv_rel,
+         it_csv_est, it_csv_val, it_csv_log, wa_resumen, v_atributo, v_ruta.
+  IF rb_sol = 'X' OR rb_ambos = 'X'.
+    APPEND VALUE #( sign = 'I' option = 'EQ' low = '1' ) TO r_objeto.
+  ENDIF.
+  IF rb_ped = 'X' OR rb_ambos = 'X'.
+    APPEND VALUE #( sign = 'I' option = 'EQ' low = '2' ) TO r_objeto.
+  ENDIF.
+  SELECT g~frgot, s~frggr, s~frgsx, g~frgkl
+    FROM t16fs AS s INNER JOIN t16fg AS g ON g~frggr = s~frggr
+    WHERE g~frgot IN @r_objeto AND g~frgkl IN @s_class
+      AND s~frggr IN @s_grupo AND s~frgsx IN @s_est
+    ORDER BY s~frggr, s~frgsx
+    INTO TABLE @DATA(it_estrategias).
+  IF it_estrategias IS INITIAL.
+    MESSAGE 'No hay estrategias para los filtros indicados' TYPE 'S'.
+    RETURN.
+  ENDIF.
+*
+* contar entradas dependientes del customizing actual segun nota 86900
+*
+  SELECT frggr, frgsx, COUNT( * ) AS qty FROM t16fv
+    WHERE frggr IN @s_grupo AND frgsx IN @s_est
+    GROUP BY frggr, frgsx INTO TABLE @DATA(it_requisitos).
+  SELECT frggr, frgsx, COUNT( * ) AS qty FROM t16fk
+    WHERE frggr IN @s_grupo AND frgsx IN @s_est
+    GROUP BY frggr, frgsx INTO TABLE @DATA(it_estados).
+  SORT it_requisitos BY frggr frgsx. SORT it_estados BY frggr frgsx.
+  v_ejecucion = |MM032_{ sy-sysid }_{ sy-mandt }_{ sy-datum }_{ sy-uzeit }|.
+  APPEND 'CHARACT_NAME;SECCION;FILA;CAMPO;VALOR' TO it_csv_det.
+  APPEND 'CLASSNUM;SECCION;FILA;CAMPO;VALOR' TO it_csv_clase.
+  v_linea = 'FRGGR;FRGSX;OBJECTKEY;CLASSNUM;CLASSTYPE;TIPO;CHARACT;VALUE_CHAR;VALUE_CHAR_LONG;' &&
+            'VALUE_NEUTRAL;VALUE_NEUTRAL_LONG;VALUE_FROM;VALUE_TO;VALUE_RELATION;' &&
+            'UNIT_FROM;UNIT_TO;UNIT_FROM_ISO;UNIT_TO_ISO;CURRENCY_FROM;CURRENCY_TO;' &&
+            'CURRENCY_FROM_ISO;CURRENCY_TO_ISO;INSTANCE;INHERITED;CHARACT_DESCR'.
+  APPEND v_linea TO it_csv_val.
+  APPEND 'SISTEMA;MANDANTE;FECHA_CLAVE;OBJETO;CLASE;ATRIBUTO;ORIGEN;TIPO;MENSAJE' TO it_csv_log.
+*
+* concatenar grupo y estrategia respetando longitud y ceros iniciales
+*
+  LOOP AT it_estrategias INTO DATA(wa_estrategia).
+    CLEAR wa_resumen.
+    wa_resumen-tipo_clase = c_tipo. wa_resumen-frgot = wa_estrategia-frgot. wa_resumen-frggr = wa_estrategia-frggr.
+    wa_resumen-frgsx = wa_estrategia-frgsx. wa_resumen-clase = wa_estrategia-frgkl.
+    CONCATENATE wa_estrategia-frggr wa_estrategia-frgsx INTO wa_resumen-objeto RESPECTING BLANKS.
+    READ TABLE it_requisitos INTO DATA(wa_requisito) WITH KEY frggr = wa_estrategia-frggr frgsx = wa_estrategia-frgsx BINARY SEARCH.
+    IF sy-subrc = 0. wa_resumen-requisitos = wa_requisito-qty. ENDIF.
+    READ TABLE it_estados INTO DATA(wa_estado) WITH KEY frggr = wa_estrategia-frggr frgsx = wa_estrategia-frgsx BINARY SEARCH.
+    IF sy-subrc = 0. wa_resumen-estados = wa_estado-qty. ENDIF.
+    PERFORM f_objeto.
+    CASE wa_resumen-estado.
+      WHEN 'E'. ADD 1 TO v_errores.
+      WHEN 'W'. ADD 1 TO v_avisos.
+    ENDCASE.
+    v_origen = 'RESUMEN'.
+    PERFORM f_registrar USING wa_resumen-estado wa_resumen-mensaje.
+    PERFORM f_fila USING wa_resumen CHANGING it_csv_est.
+    APPEND wa_resumen TO it_resumen.
+  ENDLOOP.
+ENDFORM.
+
+*
+* mostrar cantidades y permitir la consulta de valores mediante doble clic
+*
+FORM f_salida.
+  DATA v_titulo TYPE lvc_title.
+  IF rb_csv = 'X'. PERFORM f_archivos. ENDIF.
+  TRY.
+      cl_salv_table=>factory( IMPORTING r_salv_table = v_alv
+                              CHANGING t_table = it_resumen ).
+      v_alv->get_functions( )->set_all( abap_true ).
+      DATA(v_columnas) = v_alv->get_columns( ).
+      v_columnas->set_optimize( abap_true ).
+      LOOP AT v_columnas->get( ) INTO DATA(wa_columna).
+        wa_columna-r_column->set_long_text( CONV #( wa_columna-columnname ) ).
+        wa_columna-r_column->set_medium_text( CONV #( wa_columna-columnname ) ).
+        wa_columna-r_column->set_short_text( CONV #( wa_columna-columnname ) ).
+      ENDLOOP.
+      v_titulo = |032 Estrategias { lines( it_resumen ) } Valores { lines( it_valores ) } E { v_errores } W { v_avisos } - Doble clic|.
+      v_alv->get_display_settings( )->set_list_header( v_titulo ).
+      DATA(v_eventos) = v_alv->get_event( ).
+      SET HANDLER cl_eventos=>detail FOR v_eventos.
+      v_alv->display( ).
+    CATCH cx_salv_msg INTO DATA(v_excepcion).
+      MESSAGE v_excepcion->get_text( ) TYPE 'S' DISPLAY LIKE 'E'.
+  ENDTRY.
+ENDFORM.
+
+*
+* @001 fin de ZMMRE0001F01
+*
+
+
+*
+* @001 fin de eventos del reporte
+*
